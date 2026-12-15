@@ -206,7 +206,7 @@ export function playWinFanfare() {
 
     const startTime = ctx.currentTime + 0.02;
 
-    notes.forEach((note) => {
+    notes.forEach((note, idx) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       const noteTime = startTime + note.time;
