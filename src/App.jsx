@@ -221,6 +221,13 @@ export default function App() {
   const [seriesWinnerInfo, setSeriesWinnerInfo] = useState(null);
   const [rematchStatus, setRematchStatus] = useState('none');
 
+  // Multiplayer: has the opponent locked their board this round?
+  const [opponentReady, setOpponentReady] = useState(false);
+  // Multiplayer: partner silent for too long (closed tab, lost signal, locked phone)
+  const [opponentOffline, setOpponentOffline] = useState(false);
+  const opponentOfflineRef = useRef(false);
+  const lastSeenRef = useRef(0);
+
   // In-Game Floating Emotes (Real-Time Reactions)
   const [floatingEmotes, setFloatingEmotes] = useState([]); // [{ id, emoji, x }]
 
@@ -289,6 +296,12 @@ export default function App() {
   const seriesLengthRef = useRef(seriesLength);
   const activeWagerRef = useRef(activeWager);
   const currentRoundRef = useRef(currentRound);
+  const roleRef = useRef(role);
+  const rematchStatusRef = useRef(rematchStatus);
+  const firstTurnRoleRef = useRef(firstTurnRole);
+  // Guards so a round is recorded exactly once on each device
+  const roundResolvedRef = useRef(false);
+  const pendingWinTimeoutRef = useRef(null);
 
   useEffect(() => { screenRef.current = screen; }, [screen]);
   useEffect(() => { connectionStatusRef.current = connectionStatus; }, [connectionStatus]);
@@ -303,6 +316,19 @@ export default function App() {
   useEffect(() => { seriesLengthRef.current = seriesLength; }, [seriesLength]);
   useEffect(() => { activeWagerRef.current = activeWager; }, [activeWager]);
   useEffect(() => { currentRoundRef.current = currentRound; }, [currentRound]);
+  useEffect(() => { roleRef.current = role; }, [role]);
+  useEffect(() => { rematchStatusRef.current = rematchStatus; }, [rematchStatus]);
+  useEffect(() => { firstTurnRoleRef.current = firstTurnRole; }, [firstTurnRole]);
+
+  // Reset per-round sync state (call whenever a new round or series begins)
+  const resetRoundSync = () => {
+    roundResolvedRef.current = false;
+    if (pendingWinTimeoutRef.current) {
+      clearTimeout(pendingWinTimeoutRef.current);
+      pendingWinTimeoutRef.current = null;
+    }
+    setOpponentReady(false);
+  };
 
   // Evaluation of current board
   const { completedLinesCount, winningTileIndices, completedLineIds } = evaluateBoard(board, calledNumbers);
@@ -479,6 +505,41 @@ export default function App() {
         setRole('guest'); // Guest is permanently Renia
       }
     } catch (e) {}
+  }, []);
+
+  // Multiplayer heartbeat: ping every 3s; flag the partner offline after 10s of silence
+  const inMultiplayerGame = role !== 'solo' && screen !== 'lobby' && screen !== 'waiting';
+  useEffect(() => {
+    if (!inMultiplayerGame) return;
+    lastSeenRef.current = Date.now();
+    const timer = setInterval(() => {
+      const conn = connRef.current;
+      if (conn && conn.open) {
+        try { conn.send({ type: 'PING' }); } catch (e) { console.warn('ping failed', e); }
+      }
+      if (!opponentOfflineRef.current && Date.now() - lastSeenRef.current > 10000) {
+        opponentOfflineRef.current = true;
+        setOpponentOffline(true);
+        showToast(`${opponentNameRef.current} seems to be offline... 📶`);
+      }
+    }, 3000);
+    return () => {
+      clearInterval(timer);
+      opponentOfflineRef.current = false;
+      setOpponentOffline(false);
+    };
+  }, [inMultiplayerGame, showToast]);
+
+  // Tell the partner when this tab is closed or navigated away
+  useEffect(() => {
+    const onPageHide = () => {
+      const conn = connRef.current;
+      if (conn && conn.open && roleRef.current !== 'solo') {
+        try { conn.send({ type: 'LEAVE' }); } catch (e) { console.warn(e); }
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
   }, []);
 
   // Cleanup WebRTC connections on unmount
@@ -662,6 +723,16 @@ export default function App() {
   // Record a round win and evaluate series outcome
   const recordRoundResult = useCallback(
     (winnerRole, winnerDisplay) => {
+      // A round can only end once per device (guards against duplicate/late packets)
+      if (roundResolvedRef.current) return;
+      roundResolvedRef.current = true;
+      if (pendingWinTimeoutRef.current) {
+        clearTimeout(pendingWinTimeoutRef.current);
+        pendingWinTimeoutRef.current = null;
+      }
+      // Solo practice vs the AI never touches lifetime stats or the Love Ledger
+      const isPractice = roleRef.current === 'solo';
+
       let nextLocalScore = localScoreRef.current;
       let nextOpponentScore = opponentScoreRef.current;
 
@@ -694,7 +765,7 @@ export default function App() {
         (winnerRole === 'opponent' && (curOpponentName.includes('Renia') || curOpponentName.includes('Rania')));
 
       // Update rounds in persistent stats
-      setStats((prev) => {
+      if (!isPractice) setStats((prev) => {
         const nextReniaRounds = winnerIsRenia
           ? (prev.reniaRoundsWon ?? prev.raniaRoundsWon ?? 0) + 1
           : (prev.reniaRoundsWon ?? prev.raniaRoundsWon ?? 0);
@@ -761,7 +832,7 @@ export default function App() {
           : seriesWinner;
 
         // Update series in persistent stats
-        setStats((prev) => {
+        if (!isPractice) setStats((prev) => {
           const isWinnerLocal = seriesWinner === 'local';
           const newStreak =
             prev.streakHolder === winnerLabel ? (prev.currentStreak || 0) + 1 : 1;
@@ -809,7 +880,7 @@ export default function App() {
           status: 'pending'
         };
 
-        setWagerHistory((prevHistory) => {
+        if (!isPractice) setWagerHistory((prevHistory) => {
           const updated = [newHistoryItem, ...(prevHistory || [])];
           try {
             localStorage.setItem('bingo_wager_history_v1', JSON.stringify(updated));
@@ -868,7 +939,18 @@ export default function App() {
     conn.on('data', (data) => {
       if (!data || typeof data !== 'object') return;
 
+      // Any packet proves the partner is alive (see heartbeat effect)
+      lastSeenRef.current = Date.now();
+      if (opponentOfflineRef.current) {
+        opponentOfflineRef.current = false;
+        setOpponentOffline(false);
+        showToast(`${opponentNameRef.current} is back online 💕`);
+      }
+
       switch (data.type) {
+        case 'PING':
+          break;
+
         case 'HELLO': {
           // Do NOT overwrite host's room wager with guest's default!
           try {
@@ -883,28 +965,11 @@ export default function App() {
             console.error('Failed to send HELLO_ACK:', e);
           }
 
-          if (screenRef.current !== 'playing') {
-            setScreen('playing');
+          if (screenRef.current === 'waiting') {
+            screenRef.current = 'playing';
             setRole('host');
-            setTurn('host');
-            setFirstTurnRole('host');
-            setLocalScore(0);
-            localScoreRef.current = 0;
-            setOpponentScore(0);
-            opponentScoreRef.current = 0;
-            setCurrentRound(1);
-            currentRoundRef.current = 1;
-            const hostEmptyBoard = Array(25).fill(null);
-            setBoard(hostEmptyBoard);
-            boardRef.current = hostEmptyBoard;
-            setIsBoardLocked(false);
-            isBoardLockedRef.current = false;
-            setSetupMode('manual');
-            prevCompletedLinesRef.current = 0;
-            prevCompletedLineIdsRef.current = [];
-            prevOpponentLinesCountRef.current = 0;
-            prevBotCompletedLineIdsRef.current = [];
-            setLineAlert(null);
+            roleRef.current = 'host';
+            startNewSeries('host');
             showToast(
               `${data.name || 'Renia'} joined! Best of ${seriesLengthRef.current} for ${activeWagerRef.current}`
             );
@@ -924,28 +989,11 @@ export default function App() {
           if (data.seriesLength) setSeriesLength(data.seriesLength);
           if (data.wager) setCustomWager(data.wager);
 
-          if (screenRef.current !== 'playing') {
-            setScreen('playing');
+          if (screenRef.current === 'lobby') {
+            screenRef.current = 'playing';
             setRole('guest');
-            setTurn(data.turn || 'host');
-            setFirstTurnRole(data.turn || 'host');
-            setLocalScore(0);
-            localScoreRef.current = 0;
-            setOpponentScore(0);
-            opponentScoreRef.current = 0;
-            setCurrentRound(1);
-            currentRoundRef.current = 1;
-            const guestEmptyBoard = Array(25).fill(null);
-            setBoard(guestEmptyBoard);
-            boardRef.current = guestEmptyBoard;
-            setIsBoardLocked(false);
-            isBoardLockedRef.current = false;
-            setSetupMode('manual');
-            prevCompletedLinesRef.current = 0;
-            prevCompletedLineIdsRef.current = [];
-            prevOpponentLinesCountRef.current = 0;
-            prevBotCompletedLineIdsRef.current = [];
-            setLineAlert(null);
+            roleRef.current = 'guest';
+            startNewSeries(data.turn || 'host');
             showToast(`Connected with ${data.name || 'Yugi'}! 💕`);
           }
           break;
@@ -970,7 +1018,7 @@ export default function App() {
             const lineClaimedText = data.lineName ? ` ${data.lineName}` : ' a line';
             const title =
               newCount >= 5
-                ? `🏆 BINGO! ${sender.toUpperCase()} WON THE ROUND!`
+                ? `🏆 BINGO! ${sender} has 5 lines!`
                 : newCount === 4
                 ? `🚨 ${sender} HAS 4 LINES!`
                 : `💕 ${sender} claimed${lineClaimedText}! (${sender}: ${newCount}/5)`;
@@ -1024,23 +1072,30 @@ export default function App() {
           // Evaluate local board with current live board
           const localEval = evaluateBoard(boardRef.current, updatedCalled);
 
-          // Check for simultaneous win
+          // The receiver of a call sees both outcomes (caller's claim + own board),
+          // so it decides the round result and tells the caller. The caller waits for it.
+          const safeSend = (msg) => {
+            try { if (conn.open) conn.send(msg); } catch (e) { console.warn('send failed', e); }
+          };
+
+          // Simultaneous win: the called number completed both boards
           if (data.isClaimingWin && localEval.completedLinesCount >= 5) {
             recordRoundResult('tie', 'Both Players');
-            conn.send({ type: 'CLAIM_TIE' });
+            safeSend({ type: 'CLAIM_TIE' });
             setTurn(data.nextTurn);
             break;
           }
 
           if (data.isClaimingWin) {
             recordRoundResult('opponent', data.senderName || opponentNameRef.current);
+            safeSend({ type: 'WIN_CONFIRMED' });
             setTurn(data.nextTurn);
             break;
           }
 
           if (localEval.completedLinesCount >= 5) {
             recordRoundResult('local', playerNameRef.current);
-            conn.send({
+            safeSend({
               type: 'CLAIM_WIN',
               winnerName: playerNameRef.current,
               senderName: playerNameRef.current
@@ -1086,12 +1141,25 @@ export default function App() {
         }
 
         case 'CLAIM_WIN': {
-          recordRoundResult('opponent', data.winnerName || opponentName);
+          recordRoundResult('opponent', data.winnerName || opponentNameRef.current);
           break;
         }
 
         case 'CLAIM_TIE': {
           recordRoundResult('tie', 'Both Players');
+          break;
+        }
+
+        case 'WIN_CONFIRMED': {
+          recordRoundResult('local', playerNameRef.current);
+          break;
+        }
+
+        case 'BOARD_READY': {
+          setOpponentReady(true);
+          if (!isBoardLockedRef.current) {
+            showToast(`${opponentNameRef.current} locked their board — your turn to get ready! 🔒`);
+          }
           break;
         }
 
@@ -1102,8 +1170,15 @@ export default function App() {
         }
 
         case 'SERIES_REMATCH_REQUEST': {
-          setRematchStatus('received');
-          showToast(`${opponentName} wants a new series!`);
+          // Both tapped "Play Another Series" at once: the host settles it by accepting
+          if (rematchStatusRef.current === 'requested' && roleRef.current === 'host') {
+            acceptRematch();
+            showToast('New series started!');
+          } else {
+            rematchStatusRef.current = 'received';
+            setRematchStatus('received');
+            showToast(`${opponentNameRef.current} wants a new series!`);
+          }
           break;
         }
 
@@ -1114,9 +1189,8 @@ export default function App() {
         }
 
         case 'LEAVE': {
-          showToast(`${opponentName} left the game.`);
-          setConnectionStatus('idle');
-          setScreen('lobby');
+          handleLeaveToLobby(false);
+          showToast(`${opponentNameRef.current} left the game.`);
           break;
         }
 
@@ -1126,7 +1200,10 @@ export default function App() {
     });
 
     conn.on('close', () => {
-      showToast(`${opponentName} disconnected`);
+      if (conn !== connRef.current) return; // a superseded connection attempt
+      if (screenRef.current !== 'lobby') {
+        showToast(`${opponentNameRef.current} disconnected`);
+      }
       setConnectionStatus('idle');
     });
 
@@ -1138,6 +1215,7 @@ export default function App() {
 
   // Helper to advance to the next round in the series
   const startNextRound = (startingTurn, roundNum) => {
+    resetRoundSync();
     const emptyBoard = Array(25).fill(null);
     const freshBotBoard = generateBoard();
     setBoard(emptyBoard);
@@ -1162,6 +1240,7 @@ export default function App() {
     shakeControls.set({ x: 0 });
     setTurn(startingTurn);
     setFirstTurnRole(startingTurn);
+    firstTurnRoleRef.current = startingTurn;
     const nextRound = roundNum || currentRoundRef.current + 1;
     setCurrentRound(nextRound);
     currentRoundRef.current = nextRound;
@@ -1192,6 +1271,7 @@ export default function App() {
 
   // Reset series for rematch
   const startNewSeries = (startingTurn) => {
+    resetRoundSync();
     const emptyBoard = Array(25).fill(null);
     const freshBotBoard = generateBoard();
     setBoard(emptyBoard);
@@ -1208,6 +1288,7 @@ export default function App() {
     setSeriesWinnerInfo(null);
     setShowPolaroidModal(false);
     setRematchStatus('none');
+    rematchStatusRef.current = 'none';
     setLocalScore(0);
     localScoreRef.current = 0;
     setOpponentScore(0);
@@ -1225,7 +1306,17 @@ export default function App() {
     shakeControls.set({ x: 0 });
     setTurn(startingTurn);
     setFirstTurnRole(startingTurn);
+    firstTurnRoleRef.current = startingTurn;
     setScreen('playing');
+  };
+
+  // Accept a pending rematch: tell the partner who starts, then reset locally
+  const acceptRematch = () => {
+    const nextStart = firstTurnRoleRef.current === 'host' ? 'guest' : 'host';
+    if (connRef.current && connRef.current.open) {
+      connRef.current.send({ type: 'SERIES_REMATCH_ACCEPT', nextStartingTurn: nextStart });
+    }
+    startNewSeries(nextStart);
   };
 
   // 1. Host: Create Room Flow (Mandatory Love Ledger Wager)
@@ -1279,13 +1370,6 @@ export default function App() {
           conn.on('open', handleOpen);
         }
 
-        conn.on('close', () => {
-          if (screenRef.current === 'playing') {
-            showToast(`${opponentName} disconnected`);
-            setConnectionStatus('idle');
-          }
-        });
-
         conn.on('error', (err) => {
           console.error('Host connection error:', err);
         });
@@ -1335,7 +1419,7 @@ export default function App() {
     setPeerError('');
     setConnectionStatus('connecting');
 
-    // 15-second connection timeout guardrail
+    // Overall connection timeout guardrail (covers up to 3 WebRTC attempts)
     joinTimeoutRef.current = setTimeout(() => {
       if (screenRef.current !== 'playing') {
         if (handshakeIntervalRef.current) {
@@ -1346,16 +1430,30 @@ export default function App() {
         setPeerError(`Could not connect to Room ${code}. Make sure Yugi has the room open.`);
         showToast(`Could not connect to Room ${code}`);
       }
-    }, 15000);
+    }, 22000);
 
     try {
       const peer = new Peer(PEER_CONFIG);
       peerRef.current = peer;
+      const hostPeerId = PEER_PREFIX + code;
+      const MAX_ATTEMPTS = 3;
 
-      peer.on('open', () => {
-        const hostPeerId = PEER_PREFIX + code;
+      // WebRTC links sometimes fail to form (ICE never completes). Instead of
+      // giving up, open a fresh data connection if one hasn't opened in 6s.
+      const attemptConnect = (attempt) => {
+        if (peerRef.current !== peer || peer.destroyed) return;
         const conn = peer.connect(hostPeerId, { reliable: true });
         connRef.current = conn;
+
+        const retryTimer = setTimeout(() => {
+          if (conn.open || screenRef.current === 'playing' || peerRef.current !== peer) return;
+          if (attempt < MAX_ATTEMPTS) {
+            console.warn(`Connection attempt ${attempt} stalled, retrying...`);
+            attemptConnect(attempt + 1);
+            try { conn.close(); } catch (e) { console.warn(e); }
+          }
+        }, 6000);
+        conn.on('open', () => clearTimeout(retryTimer));
 
         // Attach data handler IMMEDIATELY
         attachDataHandler(conn);
@@ -1401,18 +1499,22 @@ export default function App() {
         }
 
         conn.on('close', () => {
+          if (conn !== connRef.current) return;
           if (handshakeIntervalRef.current) {
             clearInterval(handshakeIntervalRef.current);
             handshakeIntervalRef.current = null;
-          }
-          if (screenRef.current === 'playing') {
-            showToast('Opponent disconnected');
-            setConnectionStatus('idle');
           }
         });
 
         conn.on('error', (err) => {
           console.error('Guest connection error:', err);
+          // A stalled earlier attempt erroring out is expected while retrying
+          if (conn !== connRef.current) return;
+          clearTimeout(retryTimer);
+          if (attempt < MAX_ATTEMPTS && screenRef.current !== 'playing') {
+            attemptConnect(attempt + 1);
+            return;
+          }
           if (handshakeIntervalRef.current) {
             clearInterval(handshakeIntervalRef.current);
             handshakeIntervalRef.current = null;
@@ -1424,7 +1526,9 @@ export default function App() {
           setPeerError(`Could not reach Room ${code}. Check the code and try again.`);
           setConnectionStatus('error');
         });
-      });
+      };
+
+      peer.on('open', () => attemptConnect(1));
 
       peer.on('error', (err) => {
         console.error('Guest peer error:', err);
@@ -1455,7 +1559,11 @@ export default function App() {
   // 3. Solo Practice vs Smart Bot Mode Flow
   const handlePlaySolo = () => {
     if (peerRef.current) peerRef.current.destroy();
+    peerRef.current = null;
+    connRef.current = null;
     setRole('solo');
+    roleRef.current = 'solo';
+    resetRoundSync();
 
     const soloOpponentName = 'Renia (AI 💕)';
     const emptyBoard = Array(25).fill(null);
@@ -1625,7 +1733,14 @@ export default function App() {
     triggerHaptic([20, 40]);
     setIsBoardLocked(true);
     isBoardLockedRef.current = true;
-    showToast('Board locked & ready! Game on! 🎯');
+    if (role !== 'solo' && connRef.current && connRef.current.open) {
+      connRef.current.send({ type: 'BOARD_READY' });
+    }
+    showToast(
+      role === 'solo' || opponentReady
+        ? 'Board locked & ready! Game on! 🎯'
+        : `Board locked! Waiting for ${opponentName} to lock theirs 🔒`
+    );
   };
 
   // Human Player taps a number tile
@@ -1683,7 +1798,14 @@ export default function App() {
       return;
     }
 
+    // Multiplayer: nobody calls numbers until both boards are locked
+    if (role !== 'solo' && !opponentReady) {
+      showToast(`Waiting for ${opponentName} to lock their board 🔒`);
+      return;
+    }
+
     if (calledNumbers.includes(number)) return;
+    if (roundResolvedRef.current || pendingWinTimeoutRef.current) return;
 
     // Process move
     playTapSound();
@@ -1707,7 +1829,12 @@ export default function App() {
     if (role === 'solo') {
       // Solo Bot Mode
       if (hasWon) {
-        recordRoundResult('local', playerNameRef.current);
+        const botNow = evaluateBoard(botBoardRef.current, nextCalled);
+        if (botNow.completedLinesCount >= 5) {
+          recordRoundResult('tie', 'Both Players');
+        } else {
+          recordRoundResult('local', playerNameRef.current);
+        }
         return;
       }
 
@@ -1782,7 +1909,17 @@ export default function App() {
       }
 
       if (hasWon) {
-        recordRoundResult('local', playerNameRef.current);
+        // Wait for the partner to confirm (they may also have BINGO => tie).
+        // Fall back to a local win if the reply never arrives.
+        if (connRef.current && connRef.current.open) {
+          showToast('BINGO! 🎉 Confirming with your partner...');
+          pendingWinTimeoutRef.current = setTimeout(() => {
+            pendingWinTimeoutRef.current = null;
+            recordRoundResult('local', playerNameRef.current);
+          }, 4000);
+        } else {
+          recordRoundResult('local', playerNameRef.current);
+        }
       }
     }
   };
@@ -1882,8 +2019,6 @@ export default function App() {
 
   // Handle Series Rematch Click
   const handleSeriesRematch = () => {
-    const nextStart = firstTurnRole === 'host' ? 'guest' : 'host';
-
     if (role === 'solo') {
       const nextSoloStart = firstTurnRole === 'player' ? 'bot' : 'player';
       startNewSeries(nextSoloStart);
@@ -1893,15 +2028,10 @@ export default function App() {
       return;
     }
 
-    if (rematchStatus === 'received') {
-      if (connRef.current && connRef.current.open) {
-        connRef.current.send({
-          type: 'SERIES_REMATCH_ACCEPT',
-          nextStartingTurn: nextStart
-        });
-      }
-      startNewSeries(nextStart);
+    if (rematchStatusRef.current === 'received') {
+      acceptRematch();
     } else {
+      rematchStatusRef.current = 'requested';
       setRematchStatus('requested');
       if (connRef.current && connRef.current.open) {
         connRef.current.send({
@@ -1913,7 +2043,9 @@ export default function App() {
   };
 
   // Leave Game / Back to Lobby
-  const handleLeaveToLobby = () => {
+  // notifyPeer=false when the partner already left (LEAVE received)
+  const handleLeaveToLobby = (notifyPeer = true) => {
+    resetRoundSync();
     if (handshakeIntervalRef.current) {
       clearInterval(handshakeIntervalRef.current);
       handshakeIntervalRef.current = null;
@@ -1922,12 +2054,23 @@ export default function App() {
       clearTimeout(joinTimeoutRef.current);
       joinTimeoutRef.current = null;
     }
-    if (connRef.current && connRef.current.open) {
-      connRef.current.send({ type: 'LEAVE' });
-      connRef.current.close();
-    }
-    if (peerRef.current) {
-      peerRef.current.destroy();
+    // Switch screen first so the closing connection doesn't toast "disconnected"
+    screenRef.current = 'lobby';
+    const conn = connRef.current;
+    const peer = peerRef.current;
+    connRef.current = null;
+    peerRef.current = null;
+    if (conn && conn.open) {
+      if (notifyPeer === true || typeof notifyPeer === 'object') {
+        try { conn.send({ type: 'LEAVE' }); } catch (e) { console.warn('LEAVE send failed', e); }
+      }
+      // Give the LEAVE packet a moment to flush before tearing down
+      setTimeout(() => {
+        try { conn.close(); } catch (e) { console.warn(e); }
+        try { if (peer) peer.destroy(); } catch (e) { console.warn(e); }
+      }, 300);
+    } else if (peer) {
+      try { peer.destroy(); } catch (e) { console.warn(e); }
     }
     setScreen('lobby');
     setConnectionStatus('idle');
@@ -1995,7 +2138,12 @@ export default function App() {
   ];
 
   const isYugi = playerName === 'Yugi';
-  if (isLocalTurn) {
+  const waitingForOpponentLock = role !== 'solo' && isBoardLocked && !opponentReady;
+  if (role !== 'solo' && opponentOffline) {
+    statusBannerText = `${opponentName} seems offline... waiting for them 📶`;
+  } else if (waitingForOpponentLock) {
+    statusBannerText = `${opponentName} is still setting up their board... 🔒`;
+  } else if (isLocalTurn) {
     const list = isYugi ? turnQuotesForYugi : turnQuotesForRenia;
     statusBannerText = list[calledNumbers.length % list.length];
   } else {
@@ -2004,7 +2152,17 @@ export default function App() {
   }
 
   return (
-    <div className="relative w-full min-h-screen flex flex-col justify-between overflow-x-hidden text-[#F8FAFC] date-night-mode bg-[#12030C]">
+    <div
+      className="relative w-full min-h-screen flex flex-col justify-between overflow-x-hidden text-[#F8FAFC] date-night-mode bg-[#12030C]"
+      data-screen={screen}
+      data-role={role}
+      data-my-turn={isLocalTurn ? 'true' : 'false'}
+      data-locked={isBoardLocked ? 'true' : 'false'}
+      data-score={`${localScore}-${opponentScore}`}
+      data-round={currentRound}
+      data-calls={calledNumbers.length}
+      data-conn={connectionStatus}
+    >
       {/* Background Ambient Glow Orbs */}
       <div className="ambient-glow-wrapper">
         <div className="glow-orb-top-left" />
@@ -2729,6 +2887,8 @@ export default function App() {
                             : undefined
                         }
                         disabled={screen !== 'playing' || (isBoardLocked && isCalled)}
+                        data-num={number ?? ''}
+                        data-called={isCalled ? 'true' : 'false'}
                         onClick={() => handleTileClick(index)}
                         className={`bingo-tile font-display ${
                           isEmpty
@@ -2879,7 +3039,11 @@ export default function App() {
                   <Lock size={13} className="text-rose-400" />
                   <span>
                     Board Locked!{' '}
-                    {isLocalTurn ? 'Your turn to call a number!' : `Waiting for ${opponentName}...`}
+                    {waitingForOpponentLock
+                      ? `Waiting for ${opponentName} to lock their board...`
+                      : isLocalTurn
+                      ? 'Your turn to call a number!'
+                      : `Waiting for ${opponentName}...`}
                   </span>
                 </div>
               ) : (
@@ -2999,6 +3163,14 @@ export default function App() {
                   <span>Start Round {roundWinnerInfo.roundNum + 1}</span>
                 </RippleButton>
               )}
+
+              {/* Always offer a way out (e.g. if the partner disconnected) */}
+              <button
+                onClick={handleLeaveToLobby}
+                className="w-full py-2 rounded-2xl glass-button text-xs font-semibold text-slate-400 hover:text-white"
+              >
+                Leave Game
+              </button>
             </motion.div>
           </motion.div>
         )}

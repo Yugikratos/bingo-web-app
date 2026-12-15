@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:e2e": "node e2e/game.e2e.cjs"
   },
   "dependencies": {
     "canvas-confetti": "^1.9.4",
@@ -23,6 +24,7 @@
     "@types/react-dom": "^19.2.7",
     "@vitejs/plugin-react": "^6.1.1",
     "oxlint": "^1.81.0",
+    "playwright-core": "^1.66.0",
     "tailwindcss": "^4.3.3",
     "vite": "^8.3.0"
   }

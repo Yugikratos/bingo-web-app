@@ -158,6 +158,13 @@
    npm run build
    ```
 
+6. **Run the end-to-end game tests** (two real headless browsers play each other over PeerJS; needs Chrome or Edge installed):
+   ```bash
+   npm run build && npm run preview -- --port 4317 --strictPort   # terminal 1
+   npm run test:e2e                                                # terminal 2
+   ```
+   Covers the lobby, a full solo series, a full multiplayer Best-of-3 with score cross-checks every round, board-lock sync, ties, simultaneous rematch, leave/disconnect/heartbeat recovery and bad room codes. Pass a URL and scenario names to narrow it down, e.g. `npm run test:e2e -- https://your-deploy.example.com tie`.
+
 ---
 
 ## 📜 License & Credits
