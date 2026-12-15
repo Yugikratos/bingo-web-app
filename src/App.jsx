@@ -870,7 +870,6 @@ export default function App() {
 
       switch (data.type) {
         case 'HELLO': {
-          setOpponentName(data.name || 'Renia');
           // Do NOT overwrite host's room wager with guest's default!
           try {
             conn.send({
@@ -922,7 +921,6 @@ export default function App() {
             clearTimeout(joinTimeoutRef.current);
             joinTimeoutRef.current = null;
           }
-          setOpponentName(data.name || 'Yugi');
           if (data.seriesLength) setSeriesLength(data.seriesLength);
           if (data.wager) setCustomWager(data.wager);
 
@@ -1460,7 +1458,6 @@ export default function App() {
     setRole('solo');
 
     const soloOpponentName = 'Renia (AI 💕)';
-    setOpponentName(soloOpponentName);
     const emptyBoard = Array(25).fill(null);
     const freshBotBoard = generateBoard();
     setBoard(emptyBoard);
@@ -2306,7 +2303,7 @@ export default function App() {
 
             {/* Create Room Button (Host is Yugi) */}
             <RippleButton
-              onClick={handleCreateRoom}
+              onClick={() => handleCreateRoom()}
               className="w-full py-3.5 rounded-2xl text-white font-bold text-base shadow-lg flex items-center justify-center gap-2 border bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-400 hover:to-rose-500 shadow-rose-500/25 border-rose-400/30"
             >
               <Users size={20} />
